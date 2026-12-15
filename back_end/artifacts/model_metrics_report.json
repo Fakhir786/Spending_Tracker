@@ -1,0 +1,85 @@
+{
+  "model": "multinomial_naive_bayes",
+  "alpha": 0.5,
+  "dataset": "F:\\FAKHIR\\Projects\\Spending_Tracker\\back_end\\data\\processed\\expenses_clean.csv",
+  "total_rows_used": 8448,
+  "train_rows": 6758,
+  "test_rows": 1690,
+  "categories": [
+    "entertainment",
+    "food_and_dining",
+    "groceries",
+    "healthcare",
+    "miscellaneous",
+    "shopping",
+    "transportation",
+    "utilities_and_bills"
+  ],
+  "accuracy": 0.9337,
+  "macro_f1": 0.9487,
+  "model_path": "F:\\FAKHIR\\Projects\\Spending_Tracker\\back_end\\artifacts\\category_classifier.joblib",
+  "report_path": "F:\\FAKHIR\\Projects\\Spending_Tracker\\back_end\\artifacts\\model_metrics_report.json",
+  "classification_report": {
+    "entertainment": {
+      "precision": 1.0,
+      "recall": 0.9915254237288136,
+      "f1-score": 0.9957446808510638,
+      "support": 118.0
+    },
+    "food_and_dining": {
+      "precision": 0.8402203856749312,
+      "recall": 1.0,
+      "f1-score": 0.9131736526946108,
+      "support": 305.0
+    },
+    "groceries": {
+      "precision": 0.8117154811715481,
+      "recall": 0.9847715736040609,
+      "f1-score": 0.8899082568807339,
+      "support": 197.0
+    },
+    "healthcare": {
+      "precision": 1.0,
+      "recall": 0.9754098360655737,
+      "f1-score": 0.9875518672199171,
+      "support": 122.0
+    },
+    "miscellaneous": {
+      "precision": 0.9635627530364372,
+      "recall": 0.6979472140762464,
+      "f1-score": 0.8095238095238095,
+      "support": 341.0
+    },
+    "shopping": {
+      "precision": 1.0,
+      "recall": 0.9913793103448276,
+      "f1-score": 0.9956709956709957,
+      "support": 116.0
+    },
+    "transportation": {
+      "precision": 1.0,
+      "recall": 1.0,
+      "f1-score": 1.0,
+      "support": 243.0
+    },
+    "utilities_and_bills": {
+      "precision": 1.0,
+      "recall": 0.9959677419354839,
+      "f1-score": 0.997979797979798,
+      "support": 248.0
+    },
+    "accuracy": 0.9337278106508876,
+    "macro avg": {
+      "precision": 0.9519373274853645,
+      "recall": 0.9546251374693757,
+      "f1-score": 0.948694132602616,
+      "support": 1690.0
+    },
+    "weighted avg": {
+      "precision": 0.9418639445012273,
+      "recall": 0.9337278106508876,
+      "f1-score": 0.931274281220746,
+      "support": 1690.0
+    }
+  }
+}
