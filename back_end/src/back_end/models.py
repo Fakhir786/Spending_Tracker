@@ -1,421 +1,215 @@
-from datetime import datetime, timezone
+"""Expense category classification using Multinomial Naive Bayes.
+
+Trains a scikit-learn Pipeline combining TF-IDF text features, one-hot encoded
+payment method, and non-negative scaled numeric columns with `MultinomialNB`,
+saves the fitted model to `category_classifier.joblib`, and writes metrics to
+`model_metrics_report.json`.
+"""
+
+from __future__ import annotations
+
 import json
 from pathlib import Path
+from typing import Any
+
 import joblib
-import numpy as np
 import pandas as pd
 from sklearn.compose import ColumnTransformer
 from sklearn.feature_extraction.text import TfidfVectorizer
-from sklearn.metrics import (
-    accuracy_score,
-    f1_score,
-    precision_score,
-    recall_score,
-)
+from sklearn.metrics import accuracy_score, classification_report, f1_score
 from sklearn.model_selection import train_test_split
+from sklearn.naive_bayes import MultinomialNB
 from sklearn.pipeline import Pipeline
-from sklearn.preprocessing import StandardScaler
-from sklearn.tree import DecisionTreeClassifier
+from sklearn.preprocessing import MaxAbsScaler, OneHotEncoder
 
 
 # Resolve F:\FAKHIR\Projects\Spending_Tracker from back_end\src\back_end\models.py
 PROJECT_ROOT = Path(__file__).resolve().parents[3]
 BACKEND_ROOT = PROJECT_ROOT / "back_end"
-PROCESSED_DATA_DIR = BACKEND_ROOT / "data" / "processed"
-ARTIFACTS_DIR = BACKEND_ROOT / "artifacts"
+DEFAULT_CLEAN_CSV_PATH = BACKEND_ROOT / "data" / "processed" / "expenses_clean.csv"
+DEFAULT_ARTIFACTS_DIR = BACKEND_ROOT / "artifacts"
+DEFAULT_MODEL_PATH = DEFAULT_ARTIFACTS_DIR / "category_classifier.joblib"
+DEFAULT_REPORT_PATH = DEFAULT_ARTIFACTS_DIR / "model_metrics_report.json"
 
-DEFAULT_CLEAN_EXPENSES_PATH = PROCESSED_DATA_DIR / "expenses_clean.csv"
-DEFAULT_CLASSIFIER_PATH = ARTIFACTS_DIR / "category_classifier.joblib"
-DEFAULT_METRICS_REPORT_PATH = ARTIFACTS_DIR / "model_metrics_report.json"
+TEXT_COL = "combined_text"
+CAT_COLS = ["payment_method"]
+NUM_COLS = ["amount", "customer_monthly_income"]
+TARGET_COL = "category"
 
 
-def _build_text_feature(df: pd.DataFrame) -> pd.Series:
-    """Combine available text columns into a single string feature for classification.
-
-    Reads text fields such as merchant name, description, notes, and payment
-    method, trims outer whitespace, lowercases text, and joins them with spaces
-    using plain string operations.
+def _prepare_features(df: pd.DataFrame) -> pd.DataFrame:
+    """Build non-negative feature columns required by `MultinomialNB`.
 
     Args:
-        df: Expense DataFrame that may contain text columns.
+        df: Cleaned expenses DataFrame.
 
     Returns:
-        A pandas Series of clean text strings aligned with `df.index`.
+        Feature DataFrame with text, categorical, and non-negative numeric columns.
     """
-    candidate_cols = ["merchant_name", "description", "notes", "payment_method"]
-    present_cols = [col for col in candidate_cols if col in df.columns]
+    work = df.copy()
 
-    if not present_cols:
-        return pd.Series([""] * len(df), index=df.index, dtype="object")
+    merchant = (
+        work.get("merchant_name", pd.Series("unknown", index=work.index))
+        .fillna("unknown")
+        .astype(str)
+    )
+    item = (
+        work.get("item_description", pd.Series("unknown", index=work.index))
+        .fillna("unknown")
+        .astype(str)
+    )
+    work[TEXT_COL] = (merchant + " " + item).str.strip()
 
-    combined_text = pd.Series([""] * len(df), index=df.index, dtype="object")
-    for col in present_cols:
-        part = df[col].fillna("").astype(str).str.strip().str.lower()
-        combined_text = (combined_text + " " + part).str.strip()
+    for col in CAT_COLS:
+        if col not in work.columns:
+            work[col] = "unknown"
+        work[col] = work[col].fillna("unknown").astype(str)
 
-    return combined_text
+    for col in NUM_COLS:
+        if col not in work.columns:
+            work[col] = 0.0
+        # MultinomialNB requires non-negative inputs; clamp missing or negative values to 0.0.
+        work[col] = pd.to_numeric(work[col], errors="coerce").fillna(0.0).clip(lower=0.0)
 
-
-def _prepare_classification_features(df: pd.DataFrame) -> pd.DataFrame:
-    """Build a clean feature DataFrame (`text_input` and `amount`) for the tree model.
-
-    Prepares text features from available text columns and converts `amount` to
-    numeric values, filling missing amounts with the column median so training,
-    tuning, and testing use the exact same input layout.
-
-    Args:
-        df: Expense DataFrame with text and/or numeric amount columns.
-
-    Returns:
-        DataFrame containing ['text_input', 'amount'] ready for the pipeline.
-    """
-    features = pd.DataFrame(index=df.index)
-    features["text_input"] = _build_text_feature(df)
-
-    if "amount" in df.columns:
-        amounts = pd.to_numeric(df["amount"], errors="coerce")
-        median_amount = float(amounts.median()) if amounts.notna().any() else 0.0
-        features["amount"] = amounts.fillna(median_amount)
-    else:
-        features["amount"] = 0.0
-
-    return features
+    return work[[TEXT_COL, *CAT_COLS, *NUM_COLS]]
 
 
-def _build_classifier_pipeline(
-    max_depth: int | None,
-    min_samples_leaf: int,
-    random_state: int = 42,
-) -> Pipeline:
-    """Create a scikit-learn pipeline with TF-IDF text, scaled amount, and DecisionTreeClassifier.
+def build_multinomial_nb_pipeline(alpha: float = 0.5) -> Pipeline:
+    """Create a preprocessing + `MultinomialNB` pipeline.
 
     Args:
-        max_depth: Maximum depth of the decision tree (None allows full depth).
-        min_samples_leaf: Minimum samples required at each leaf node.
-        random_state: Seed for reproducible tree behavior.
+        alpha: Laplace/Lidstone smoothing parameter for `MultinomialNB`.
 
     Returns:
-        An unfitted scikit-learn `Pipeline`.
+        Unfitted scikit-learn `Pipeline`.
     """
     preprocessor = ColumnTransformer(
         transformers=[
-            ("text", TfidfVectorizer(lowercase=True, ngram_range=(1, 2)), "text_input"),
-            ("num", StandardScaler(), ["amount"]),
+            ("text", TfidfVectorizer(lowercase=True, ngram_range=(1, 2)), TEXT_COL),
+            ("cat", OneHotEncoder(handle_unknown="ignore"), CAT_COLS),
+            ("num", MaxAbsScaler(), NUM_COLS),
         ],
         remainder="drop",
     )
-
     return Pipeline(
         steps=[
-            ("preprocessor", preprocessor),
-            (
-                "classifier",
-                DecisionTreeClassifier(
-                    max_depth=max_depth,
-                    min_samples_leaf=min_samples_leaf,
-                    random_state=random_state,
-                ),
-            ),
+            ("prep", preprocessor),
+            ("clf", MultinomialNB(alpha=alpha)),
         ]
     )
 
 
-def _compute_classification_metrics(
-    y_true: pd.Series, y_pred: np.ndarray
-) -> dict[str, float]:
-    """Compute weighted F1, accuracy, precision, and recall for category predictions.
-
-    Weighted F1 is chosen as the main hyperparameter selection metric because
-    personal spending categories are typically imbalanced across classes.
-
-    Args:
-        y_true: Ground-truth category labels.
-        y_pred: Predicted category labels from the model.
-
-    Returns:
-        Dictionary of rounded evaluation metrics.
-    """
-    return {
-        "f1_weighted": round(
-            float(f1_score(y_true, y_pred, average="weighted", zero_division=0)), 4
-        ),
-        "accuracy": round(float(accuracy_score(y_true, y_pred)), 4),
-        "precision_weighted": round(
-            float(precision_score(y_true, y_pred, average="weighted", zero_division=0)),
-            4,
-        ),
-        "recall_weighted": round(
-            float(recall_score(y_true, y_pred, average="weighted", zero_division=0)), 4
-        ),
-    }
-
-
-def train_and_tune_category_classifier(
-    df: pd.DataFrame,
+def train_multinomial_nb(
+    csv_path: str | Path = DEFAULT_CLEAN_CSV_PATH,
+    model_path: str | Path = DEFAULT_MODEL_PATH,
+    report_path: str | Path = DEFAULT_REPORT_PATH,
+    alpha: float = 0.5,
     test_size: float = 0.2,
-    val_size_from_train: float = 0.2,
-    random_state: int = 42,
-) -> tuple[Pipeline, dict[str, object]]:
-    """Train, tune hyperparameters, and evaluate a DecisionTreeClassifier pipeline.
-
-    Splits data into a final test holdout set and a training/validation portion,
-    evaluates candidate `max_depth` and `min_samples_leaf` values using
-    `f1_weighted` on validation data, and then evaluates the best model on the
-    unseen test split.
+) -> dict[str, Any]:
+    """Train `MultinomialNB`, save the `.joblib` model, and write a JSON report.
 
     Args:
-        df: Labeled expense DataFrame containing 'category' and feature columns.
-        test_size: Fraction of full dataset reserved for final testing.
-        val_size_from_train: Fraction of training rows held out for tuning selection.
-        random_state: Seed for reproducible dataset splits and tree training.
+        csv_path: Path to `expenses_clean.csv`.
+        model_path: Output path for the saved classifier.
+        report_path: Output path for the evaluation JSON report.
+        alpha: Smoothing parameter passed to `MultinomialNB`.
+        test_size: Holdout fraction used for evaluation.
 
     Returns:
-        A tuple of `(best_pipeline, stage_report)` containing the best fitted
-        pipeline and a dictionary with 'train', 'tuning', and 'test' metrics.
+        Summary dictionary including metrics and saved artifact paths.
     """
-    if df.empty or "category" not in df.columns:
-        raise ValueError("DataFrame must be non-empty and include a 'category' column.")
+    src_path = Path(csv_path)
+    out_model = Path(model_path)
+    out_report = Path(report_path)
 
-    work = df.copy()
-    work["category"] = work["category"].fillna("").astype(str).str.strip()
-    work = work[work["category"] != ""].reset_index(drop=True)
+    if not src_path.exists():
+        raise FileNotFoundError(f"Cleaned expenses CSV not found: {src_path}")
 
-    unique_classes = work["category"].nunique()
-    if len(work) < 15 or unique_classes < 2:
-        raise ValueError(
-            "Need at least 15 labeled rows across at least 2 categories for train/tune/test."
-        )
+    df = pd.read_csv(src_path)
+    if TARGET_COL not in df.columns:
+        raise ValueError(f"Missing target column '{TARGET_COL}' in {src_path}")
 
-    X = _prepare_classification_features(work)
-    y = work["category"]
+    df = df.dropna(subset=[TARGET_COL]).copy()
+    df[TARGET_COL] = df[TARGET_COL].astype(str).str.strip().str.lower()
+    df = df[df[TARGET_COL] != ""]
+
+    if len(df) < 5 or df[TARGET_COL].nunique() < 2:
+        raise ValueError("Need at least 5 labeled rows and 2 categories to train.")
+
+    X = _prepare_features(df)
+    y = df[TARGET_COL]
 
     class_counts = y.value_counts()
-    can_stratify_full = (
-        bool((class_counts >= 2).all()) and len(work) * test_size >= unique_classes
-    )
+    can_stratify = bool(class_counts.min() >= 2 and len(df) * test_size >= y.nunique())
 
-    X_train_full, X_test, y_train_full, y_test = train_test_split(
+    X_train, X_test, y_train, y_test = train_test_split(
         X,
         y,
         test_size=test_size,
-        random_state=random_state,
-        stratify=y if can_stratify_full else None,
+        random_state=42,
+        stratify=y if can_stratify else None,
     )
 
-    train_full_counts = y_train_full.value_counts()
-    can_stratify_val = (
-        bool((train_full_counts >= 2).all())
-        and len(X_train_full) * val_size_from_train >= unique_classes
-    )
+    pipeline = build_multinomial_nb_pipeline(alpha=alpha)
+    pipeline.fit(X_train, y_train)
+    preds = pipeline.predict(X_test)
 
-    X_sub_train, X_val, y_sub_train, y_val = train_test_split(
-        X_train_full,
-        y_train_full,
-        test_size=val_size_from_train,
-        random_state=random_state,
-        stratify=y_train_full if can_stratify_val else None,
-    )
+    acc = float(accuracy_score(y_test, preds))
+    macro_f1 = float(f1_score(y_test, preds, average="macro", zero_division=0))
+    report_dict = classification_report(y_test, preds, output_dict=True, zero_division=0)
 
-    baseline_model = _build_classifier_pipeline(
-        max_depth=None, min_samples_leaf=1, random_state=random_state
-    )
-    baseline_model.fit(X_sub_train, y_sub_train)
-    train_metrics = _compute_classification_metrics(
-        y_sub_train, baseline_model.predict(X_sub_train)
-    )
-    val_baseline_metrics = _compute_classification_metrics(
-        y_val, baseline_model.predict(X_val)
-    )
+    out_model.parent.mkdir(parents=True, exist_ok=True)
+    out_report.parent.mkdir(parents=True, exist_ok=True)
+    joblib.dump(pipeline, out_model)
 
-    candidate_params: list[tuple[int | None, int]] = [
-        (8, 2),
-        (12, 3),
-        (16, 3),
-        (20, 5),
-        (None, 2),
-    ]
-
-    tuning_trials: list[dict[str, object]] = []
-    best_params: dict[str, int | None] = {"max_depth": None, "min_samples_leaf": 1}
-    best_val_f1 = -1.0
-
-    for max_depth, min_samples_leaf in candidate_params:
-        trial_model = _build_classifier_pipeline(
-            max_depth=max_depth,
-            min_samples_leaf=min_samples_leaf,
-            random_state=random_state,
-        )
-        trial_model.fit(X_sub_train, y_sub_train)
-        val_preds = trial_model.predict(X_val)
-        trial_scores = _compute_classification_metrics(y_val, val_preds)
-
-        tuning_trials.append(
-            {
-                "max_depth": max_depth,
-                "min_samples_leaf": min_samples_leaf,
-                "val_f1_weighted": trial_scores["f1_weighted"],
-                "val_accuracy": trial_scores["accuracy"],
-            }
-        )
-
-        if trial_scores["f1_weighted"] > best_val_f1:
-            best_val_f1 = trial_scores["f1_weighted"]
-            best_params = {
-                "max_depth": max_depth,
-                "min_samples_leaf": min_samples_leaf,
-            }
-
-    best_model = _build_classifier_pipeline(
-        max_depth=best_params["max_depth"],
-        min_samples_leaf=int(best_params["min_samples_leaf"] or 1),
-        random_state=random_state,
-    )
-    best_model.fit(X_train_full, y_train_full)
-    test_preds = best_model.predict(X_test)
-    test_metrics = _compute_classification_metrics(y_test, test_preds)
-
-    report: dict[str, object] = {
-        "model_type": "DecisionTreeClassifier",
-        "primary_tuning_metric": "f1_weighted",
-        "dataset_splits": {
-            "sub_train_rows": int(len(X_sub_train)),
-            "val_rows": int(len(X_val)),
-            "train_full_rows": int(len(X_train_full)),
-            "test_rows": int(len(X_test)),
-            "num_categories": int(unique_classes),
-        },
-        "train_metrics": train_metrics,
-        "tuning": {
-            "baseline_val_metrics": val_baseline_metrics,
-            "best_params": best_params,
-            "best_val_f1_weighted": best_val_f1,
-            "trials": tuning_trials,
-        },
-        "test_metrics": test_metrics,
+    summary: dict[str, Any] = {
+        "model": "multinomial_naive_bayes",
+        "alpha": alpha,
+        "dataset": str(src_path),
+        "total_rows_used": int(len(df)),
+        "train_rows": int(len(X_train)),
+        "test_rows": int(len(X_test)),
+        "categories": sorted(y.unique().tolist()),
+        "accuracy": round(acc, 4),
+        "macro_f1": round(macro_f1, 4),
+        "model_path": str(out_model),
+        "report_path": str(out_report),
+        "classification_report": report_dict,
     }
-    return best_model, report
+    out_report.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+    return summary
 
 
-def save_model_artifact(
-    model: object, artifact_path: Path = DEFAULT_CLASSIFIER_PATH
-) -> Path:
-    """Save a trained model or pipeline to disk using joblib.
-
-    Args:
-        model: Fitted scikit-learn Pipeline or estimator to save.
-        artifact_path: Target path for the `.joblib` artifact file.
-
-    Returns:
-        The `Path` where the model artifact was saved.
-    """
-    target_path = Path(artifact_path)
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-    joblib.dump(model, target_path)
-    return target_path
-
-
-def load_model_artifact(artifact_path: Path = DEFAULT_CLASSIFIER_PATH) -> object:
-    """Load a saved model artifact from disk using joblib.
+def predict_expense_category(
+    record: dict[str, Any],
+    model_path: str | Path = DEFAULT_MODEL_PATH,
+    classifier: Any | None = None,
+) -> str:
+    """Predict a category for a single expense dictionary using `MultinomialNB`.
 
     Args:
-        artifact_path: Path to the saved `.joblib` artifact file.
+        record: Expense dictionary with merchant, item, payment, or amount fields.
+        model_path: Path to saved `.joblib` model if `classifier` is not supplied.
+        classifier: Optional pre-loaded model pipeline.
 
     Returns:
-        The loaded model or pipeline object.
+        Predicted category string.
     """
-    target_path = Path(artifact_path)
-    if not target_path.exists():
-        raise FileNotFoundError(f"Model artifact not found at: {target_path}")
+    model = classifier
+    if model is None:
+        path = Path(model_path)
+        if not path.exists():
+            return "miscellaneous"
+        model = joblib.load(path)
 
-    return joblib.load(target_path)
-
-
-def predict_categories(model: Pipeline, df: pd.DataFrame) -> pd.Series:
-    """Predict expense categories for new transactions using a trained classifier.
-
-    Args:
-        model: Fitted classification `Pipeline`.
-        df: DataFrame of transactions to classify.
-
-    Returns:
-        A pandas Series of predicted category names.
-    """
-    if df.empty:
-        return pd.Series([], index=df.index, dtype="object")
-
-    X = _prepare_classification_features(df)
-    preds = model.predict(X)
-    return pd.Series(preds, index=df.index, name="predicted_category")
-
-
-def save_metrics_report(
-    report_data: dict[str, object],
-    report_path: Path = DEFAULT_METRICS_REPORT_PATH,
-) -> Path:
-    """Save training, tuning, and testing model metrics to a JSON report file.
-
-    Args:
-        report_data: Dictionary containing model training, tuning, and test metrics.
-        report_path: Destination file path for the saved JSON report.
-
-    Returns:
-        The `Path` where the metrics report was saved.
-    """
-    target_path = Path(report_path)
-    target_path.parent.mkdir(parents=True, exist_ok=True)
-
-    with target_path.open("w", encoding="utf-8") as file_obj:
-        json.dump(report_data, file_obj, indent=2)
-
-    return target_path
-
-
-def run_models_pipeline(
-    clean_path: Path = DEFAULT_CLEAN_EXPENSES_PATH,
-    artifact_path: Path = DEFAULT_CLASSIFIER_PATH,
-    report_path: Path = DEFAULT_METRICS_REPORT_PATH,
-) -> dict[str, object]:
-    """Run training, tuning, testing, artifact saving, and metrics report export.
-
-    Args:
-        clean_path: Path to the cleaned expenses CSV file.
-        artifact_path: Destination path for saving the best classifier `.joblib`.
-        report_path: Destination path for saving the JSON metrics report.
-
-    Returns:
-        The complete report dictionary written to disk.
-    """
-    full_report: dict[str, object] = {
-        "generated_at_utc": datetime.now(timezone.utc).isoformat(),
-        "source_dataset": str(clean_path),
-    }
-
-    if not clean_path.exists():
-        print(f"Cleaned data not found at {clean_path}; skipping model training.")
-        full_report["status"] = "skipped_missing_data"
-        save_metrics_report(full_report, report_path)
-        return full_report
-
-    df = pd.read_csv(clean_path)
-    full_report["rows_loaded"] = int(len(df))
-
-    try:
-        best_classifier, clf_report = train_and_tune_category_classifier(df)
-        saved_artifact = save_model_artifact(best_classifier, artifact_path)
-        clf_report["artifact_path"] = str(saved_artifact)
-        full_report["classifier"] = clf_report
-    except ValueError as exc:
-        full_report["classifier_error"] = str(exc)
-
-    saved_report = save_metrics_report(full_report, report_path)
-    full_report["report_path"] = str(saved_report)
-    return full_report
+    features = _prepare_features(pd.DataFrame([record]))
+    return str(model.predict(features)[0]).strip().lower()
 
 
 if __name__ == "__main__":
-    summary = run_models_pipeline()
-    print("Saved model metrics report to:", summary.get("report_path"))
-    if "classifier" in summary:
-        clf = summary["classifier"]
-        print("Classifier tuning best params:", clf["tuning"]["best_params"])
-        print("Classifier test metrics:", clf["test_metrics"])
+    result = train_multinomial_nb()
+    print(f"Model      : {result['model']}")
+    print(f"Accuracy   : {result['accuracy']}")
+    print(f"Macro F1   : {result['macro_f1']}")
+    print(f"Saved model: {result['model_path']}")
+    print(f"Saved JSON : {result['report_path']}")
