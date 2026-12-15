@@ -7,7 +7,17 @@ authors = [
     { name = "Fakhir786", email = "fakhirashar@gmail.com" }
 ]
 requires-python = ">=3.14"
-dependencies = []
+dependencies = [
+    "google-genai>=3.9.0",
+    "joblib>=1.6.0",
+    "matplotlib>=3.11.2",
+    "numpy>=2.5.5",
+    "pandas>=3.1.2",
+    "pillow>=13.0.0",
+    "python-dotenv>=1.2.4",
+    "scikit-learn>=1.10.0",
+    "streamlit>=1.68.0",
+]
 
 [project.scripts]
 back-end = "back_end:main"
