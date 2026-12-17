@@ -1,6 +1,5 @@
-from pathlib import Path
 import sys
-
+from pathlib import Path
 
 # Resolve back_end root and add back_end/src to sys.path for module imports
 BACKEND_ROOT = Path(__file__).resolve().parent
